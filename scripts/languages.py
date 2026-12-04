@@ -4,22 +4,26 @@
 Self-hosted on purpose: public stats services are often rate-limited or down, and an image that fails to load
 looks worse than no chart at all. Runs weekly in GitHub Actions (.github/workflows/languages.yml); standard library only.
 
-How the share is computed:
-  - public, non-fork, non-archived repositories of the user, except this profile repository;
-  - each repository counts the same (its own language split), so one repo with vendored libraries cannot dominate;
-  - markup and styling (HTML, CSS, SCSS) and GitHub's misdetections (Hack, Roff) are left out;
-  - Blade (Laravel templates) is counted as PHP.
+How the share is computed (what I actually wrote, not what merely exists):
+  - every repository the token can read (own, collaborator, organization), private ones included;
+  - each repository weighs by the commits I authored on its default branch in the last 12 months,
+    split by that repository's language mix;
+  - markup and styling (HTML, Blade templates, CSS, SCSS) and GitHub's misdetections (Hack, Roff) are left out;
+  - only percentages are published: no repository name leaves the API.
 
-    GITHUB_TOKEN=... python scripts/languages.py            # token optional locally, raises the API rate limit
+Private repositories need a personal token (classic, scopes repo + read:org), stored as the STATS_TOKEN secret;
+the default Actions token sees nothing private, so the workflow skips the update when the secret is missing.
+
+    GITHUB_TOKEN=$(gh auth token) python scripts/languages.py
 """
 import json
 import os
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 USER = os.environ.get("PROFILE_USER", "cristianoliveira30")
-IGNORE = {"HTML", "CSS", "SCSS", "Hack", "Roff"}
-MERGE = {"Blade": "PHP"}
+IGNORE = {"HTML", "Blade", "CSS", "SCSS", "Hack", "Roff"}
 TOP = 8
 # GitHub Linguist colours, so the chart matches the language dots across GitHub
 COLORS = {
@@ -32,44 +36,61 @@ THEMES = {
     "dark": {"bg": "#0d1117", "title": "#e6edf3", "text": "#c9d1d9", "muted": "#8b949e", "border": "#30363d", "track": "#21262d"},
     "light": {"bg": "#ffffff", "title": "#1f2328", "text": "#1f2328", "muted": "#59636e", "border": "#d1d9e0", "track": "#eff2f5"},
 }
+REPOS_QUERY = """query($id: ID!, $since: GitTimestamp!, $after: String) { viewer { repositories(first: 50, after: $after,
+  affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+  pageInfo { hasNextPage endCursor }
+  nodes { nameWithOwner isFork languages(first: 20) { edges { size node { name } } }
+    defaultBranchRef { target { ... on Commit { history(author: {id: $id}, since: $since) { totalCount } } } } } } } }"""
 
 
-def api(path):
-    request = urllib.request.Request(f"https://api.github.com/{path}", headers={"Accept": "application/vnd.github+json"})
-    if os.environ.get("GITHUB_TOKEN"):
-        request.add_header("Authorization", f"Bearer {os.environ['GITHUB_TOKEN']}")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+def graphql(query, **variables):
+    request = urllib.request.Request(
+        "https://api.github.com/graphql", data=json.dumps({"query": query, "variables": variables}).encode(),
+        headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        body = json.load(response)
+    if body.get("errors"):
+        raise SystemExit(f"GitHub API: {body['errors'][0].get('message')}")
+    return body["data"]
 
 
 def shares():
-    totals, counted = {}, 0
-    for repo in api(f"users/{USER}/repos?per_page=100&type=owner"):
-        # the profile repo itself only holds this script; counting it would inflate Python
-        if repo["fork"] or repo["archived"] or repo["name"].lower() == USER.lower():
-            continue
-        langs = {}
-        for name, size in api(f"repos/{USER}/{repo['name']}/languages").items():
-            if name not in IGNORE:
-                langs[MERGE.get(name, name)] = langs.get(MERGE.get(name, name), 0) + size
-        total = sum(langs.values())
-        if not total:
-            continue
-        counted += 1
-        for name, size in langs.items():
-            totals[name] = totals.get(name, 0) + size / total
-    ranked = sorted(((name, value / counted) for name, value in totals.items()), key=lambda item: -item[1])
+    viewer_id = graphql("{ viewer { id } }")["viewer"]["id"]
+    since = (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    totals, repos, commits, after = {}, 0, 0, None
+    while True:
+        page = graphql(REPOS_QUERY, id=viewer_id, since=since, after=after)["viewer"]["repositories"]
+        for repo in page["nodes"]:
+            # the profile repo itself only holds this script; counting it would inflate Python
+            if repo["isFork"] or repo["nameWithOwner"].lower() == f"{USER}/{USER}".lower():
+                continue
+            mine = ((repo["defaultBranchRef"] or {}).get("target") or {}).get("history", {}).get("totalCount", 0)
+            langs = {e["node"]["name"]: e["size"] for e in repo["languages"]["edges"] if e["node"]["name"] not in IGNORE}
+            size = sum(langs.values())
+            if not mine or not size:
+                continue
+            repos, commits = repos + 1, commits + mine
+            for name, value in langs.items():
+                totals[name] = totals.get(name, 0) + mine * value / size
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    if not commits:
+        raise SystemExit("No commits found: the token probably cannot read the repositories.")
+    weight = sum(totals.values())
+    ranked = sorted(((name, value / weight) for name, value in totals.items()), key=lambda item: -item[1])
     top, rest = ranked[:TOP], sum(value for _, value in ranked[TOP:])
     if rest >= 0.005:
         top.append(("Other", rest))
-    return top, counted
+    return top, repos, commits
 
 
 def esc(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def render(items, repos, theme):
+def render(items, repos, commits, theme):
     c = THEMES[theme]
     width, pad, bar_y, bar_h = 820, 28, 74, 12
     cols, row_h, legend_y = 4, 34, 122
@@ -98,7 +119,7 @@ def render(items, repos, theme):
         )
     return f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="t d">
 <title id="t">Most used languages</title>
-<desc id="d">{esc(", ".join(f"{n} {v * 100:.1f}%" for n, v in items))}. Share across {repos} public repositories, each counted equally.</desc>
+<desc id="d">{esc(", ".join(f"{n} {v * 100:.1f}%" for n, v in items))}. Weighted by {commits} commits in {repos} repositories, private included, over the last 12 months.</desc>
 <style>
   text {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }}
   .title {{ fill: {c["title"]}; font-size: 17px; font-weight: 600; }}
@@ -113,7 +134,7 @@ def render(items, repos, theme):
 </style>
 <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" fill="{c["bg"]}" stroke="{c["border"]}"/>
 <text x="{pad}" y="40" class="title">Most used languages</text>
-<text x="{width - pad}" y="40" class="sub" text-anchor="end">{repos} public repositories · each counted equally · no HTML/CSS</text>
+<text x="{width - pad}" y="40" class="sub" text-anchor="end">last 12 months · {commits:,} commits · {repos} repos incl. private · no HTML/CSS</text>
 <clipPath id="bar"><rect x="{pad}" y="{bar_y}" width="{inner}" height="{bar_h}" rx="6"/></clipPath>
 <rect x="{pad}" y="{bar_y}" width="{inner}" height="{bar_h}" rx="6" fill="{c["track"]}"/>
 <g clip-path="url(#bar)">{"".join(segments)}</g>
@@ -123,12 +144,12 @@ def render(items, repos, theme):
 
 
 def main():
-    items, repos = shares()
+    items, repos, commits = shares()
     out = Path(__file__).resolve().parents[1] / "assets"
     out.mkdir(exist_ok=True)
     for theme in THEMES:
-        (out / f"languages-{theme}.svg").write_text(render(items, repos, theme), encoding="utf-8")
-    print(", ".join(f"{name} {value * 100:.1f}%" for name, value in items), f"({repos} repos)")
+        (out / f"languages-{theme}.svg").write_text(render(items, repos, commits, theme), encoding="utf-8")
+    print(", ".join(f"{name} {value * 100:.1f}%" for name, value in items), f"({commits} commits, {repos} repos)")
 
 
 if __name__ == "__main__":

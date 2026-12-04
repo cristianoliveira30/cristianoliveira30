@@ -116,10 +116,10 @@ Vulnerability testing and software testing.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/languages-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/languages-light.svg">
-  <img src="assets/languages-light.svg" alt="Most used languages across my public repositories" width="100%">
+  <img src="assets/languages-light.svg" alt="Most used languages, weighted by my commits in the last 12 months" width="100%">
 </picture>
 
-<sub>Public repositories only, each counted equally, without HTML and CSS. Most of my production work lives in private repositories. Updated weekly by a GitHub Action (<a href="scripts/languages.py">scripts/languages.py</a>).</sub>
+<sub>Weighted by the commits I authored in the last 12 months, private and work repositories included (only percentages are published), without HTML, Blade and CSS. Updated weekly by a GitHub Action (<a href="scripts/languages.py">scripts/languages.py</a>).</sub>
 
 ---
 

@@ -26,10 +26,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      # STATS_TOKEN: personal token (repo + read:org) that can read the private repositories.
+      # Without it the default token would see public repos only and shrink the chart, so keep the current one.
       - name: Draw the chart
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/languages.py
+          GITHUB_TOKEN: ${{ secrets.STATS_TOKEN }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::notice::STATS_TOKEN secret not set; keeping the current chart."
+            exit 0
+          fi
+          python scripts/languages.py
 
       - name: Commit if it changed
         run: |
