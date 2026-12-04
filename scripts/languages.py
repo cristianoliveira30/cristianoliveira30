@@ -5,7 +5,7 @@ Self-hosted on purpose: public stats services are often rate-limited or down, an
 looks worse than no chart at all. Runs weekly in GitHub Actions (.github/workflows/languages.yml); standard library only.
 
 How the share is computed:
-  - public, non-fork, non-archived repositories of the user;
+  - public, non-fork, non-archived repositories of the user, except this profile repository;
   - each repository counts the same (its own language split), so one repo with vendored libraries cannot dominate;
   - markup and styling (HTML, CSS, SCSS) and GitHub's misdetections (Hack, Roff) are left out;
   - Blade (Laravel templates) is counted as PHP.
@@ -45,7 +45,8 @@ def api(path):
 def shares():
     totals, counted = {}, 0
     for repo in api(f"users/{USER}/repos?per_page=100&type=owner"):
-        if repo["fork"] or repo["archived"]:
+        # the profile repo itself only holds this script; counting it would inflate Python
+        if repo["fork"] or repo["archived"] or repo["name"].lower() == USER.lower():
             continue
         langs = {}
         for name, size in api(f"repos/{USER}/{repo['name']}/languages").items():
